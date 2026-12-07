@@ -7,6 +7,7 @@ import { PaperJob, ProcessedQuestion } from '@/lib/types';
 import { fileToGenerativePart, generateQuestionFileContent, generateSolutionFileContent, downloadDocFile } from '@/lib/utils';
 import { Preview } from '@/components/Preview';
 import LoginScreen from '@/components/Login';
+import { newTaskId } from '@/pw_access.js';
 
 // ─── Exam / Subject config ────────────────────────────────────────────────────
 const EXAM_SUBJECTS: Record<string, { label: string; value: string }[]> = {
@@ -171,7 +172,8 @@ export default function Home() {
     try {
       const base = {
         subject: job.subject,
-        filename: job.name,
+        filename: job.qFile.name,
+        task_id: newTaskId('paper'),
         qPdfBase64: job.qFileBase64.data,
         qMime: job.qFileBase64.mimeType,
         sPdfBase64: job.sFileBase64.data,
@@ -219,9 +221,9 @@ export default function Home() {
             batchData = await safeApiFetch(payload);
             break;
           } catch (err: any) {
-            // one automatic retry per batch for transient failures; auth
-            // problems (401/403) must surface immediately
-            if (err?.status === 401 || err?.status === 403 || attempt >= 1) throw err;
+            // One automatic retry for transient failures. Access and budget
+            // errors need to go back to the user immediately.
+            if ([401, 403, 422].includes(err?.status) || attempt >= 1) throw err;
             await new Promise(r => setTimeout(r, 2500));
           }
         }

@@ -3,7 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { getToken } from 'next-auth/jwt';
 import { authOptions } from '@/lib/auth';
 import { createGoogleTokenProvider, GoogleTokenError } from '@/lib/googleToken';
-import { checkAllowedStatus, geminiGenerate, PWAccessError } from '@/pw_access.js';
+import { checkAllowedStatus, geminiGenerate, newTaskId, PWAccessError } from '@/pw_access.js';
 
 export const maxDuration = 300;
 
@@ -312,13 +312,6 @@ const BATCH_THINKING_LEVEL = process.env.BATCH_THINKING_LEVEL ?? '';
 const thinkingConfigOrNone = (level: string) =>
   level ? { thinkingConfig: { thinkingLevel: level } } : {};
 
-const SAFETY_SETTINGS = [
-  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
-  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
-  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
-  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
-];
-
 const COUNT_PROMPT = "Analyze the uploaded Question Paper and Solution Paper. How many distinct questions are there? Return ONLY the integer number.";
 
 function geminiSystemInstruction(text: string) {
@@ -419,6 +412,9 @@ export async function POST(req: Request) {
 
     const body = await req.json();
     const { action, subject = 'jee', filename = '' } = body;
+    const taskId = typeof body.task_id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(body.task_id)
+      ? body.task_id
+      : newTaskId('paper');
     const { qPdfBase64, qMime, sPdfBase64, sMime } = body;
     if (!qPdfBase64 || !sPdfBase64) {
       return NextResponse.json({ error: 'Missing PDF data' }, { status: 400 });
@@ -427,11 +423,8 @@ export async function POST(req: Request) {
     const systemInstruction = getSystemInstruction(subject);
     const inputUnit = 'No. of questions';
 
-    // One paper is processed across MANY short requests — one 'count', then
-    // one 'batch' per 5 questions — driven by the browser, so no single
-    // request has to outlive Vercel's function time cap. Without a
-    // UsageSession, each call self-logs to Usage Cost as it happens, so even
-    // an abandoned run accounts for what it spent.
+    // The browser sends one task ID for the count and every batch. The proxy
+    // groups usage under that ID, with each batch contributing its own volume.
     const initialUserTurn = {
       role: 'user',
       parts: [
@@ -447,13 +440,13 @@ export async function POST(req: Request) {
         request: {
           contents: [initialUserTurn],
           systemInstruction: geminiSystemInstruction(systemInstruction),
-          safetySettings: SAFETY_SETTINGS,
           generationConfig: {
             ...thinkingConfigOrNone(COUNT_THINKING_LEVEL),
           },
         },
         filename,
         input_unit: inputUnit,
+        task_id: taskId,
       }));
 
       const countText = getGeminiText(countProxyResponse.result);
@@ -500,7 +493,6 @@ export async function POST(req: Request) {
         request: {
           contents,
           systemInstruction: geminiSystemInstruction(systemInstruction),
-          safetySettings: SAFETY_SETTINGS,
           generationConfig: {
             responseMimeType: 'application/json',
             responseSchema: RESPONSE_SCHEMA,
@@ -509,7 +501,8 @@ export async function POST(req: Request) {
         },
         filename,
         input_unit: inputUnit,
-        count: totalQuestions as any,
+        task_id: taskId,
+        count: endIndex - startIndex + 1,
       }));
 
       const jsonText = getGeminiText(batchProxyResponse.result) || '[]';
@@ -528,6 +521,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Please refresh the page — the app was updated.' }, { status: 400 });
   } catch (error: any) {
     console.error("API Generate Error:", error);
+    if (error instanceof PWAccessError && error.status === 422 && /\bbudget(?:\b|_)/i.test(error.message)) {
+      return NextResponse.json({ error: 'The daily AI budget is exhausted. Try again after it resets.' }, { status: 422 });
+    }
     return NextResponse.json({ error: error.message || "Internal Server Error" }, { status: 500 });
   }
 }
